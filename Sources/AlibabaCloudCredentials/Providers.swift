@@ -79,6 +79,7 @@ public class EcsRamRoleCredentialProvider: CredentialsProvider {
             super.expiration = expiration.convertToDate(format: DateFormat).toTimestamp()
             let token: String = result["SecurityToken"] as! String
             let credential : StsCredential = try StsCredential(ak, secret, token)
+            credential.credentialPath = CredentialPath.instanceRolePath
             return credential
         } else {
             throw CredentialException.RequestError(result)
@@ -93,6 +94,18 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
     private var durationSeconds: Int
     private let accessKeyId: String
     private let accessKeySecret: String
+    private let securityToken: String
+    private let stsHost: String
+    private let transportProtocol: String
+
+    /// Ordered path of the material this provider assumes the role with, with
+    /// the AssumeRole action appended, e.g. `e,a,r,t`.
+    let credentialPath: String
+
+    /// Upstream provider for composable chains such as OIDC -> AssumeRole ->
+    /// AssumeRole. Each refresh acquires one upstream snapshot and signs the
+    /// AssumeRole call with it; nil keeps the Config-only static material.
+    private let sourceProvider: CredentialsProvider?
 
     private var roleArn: String
     private var policy: String
@@ -100,11 +113,43 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
     private var readTimeout : Int
 
     public init(config: Config) throws {
-        if (config.accessKeyId ?? "").isEmpty || (config.accessKeySecret ?? "").isEmpty {
-            throw CredentialException.EmptyOrNil("accessKeyId or accessKeySecret cannot be empty.")
-        }
-        self.accessKeyId = config.accessKeyId!
-        self.accessKeySecret = config.accessKeySecret!
+        let material = try CredentialPath.resolveStaticMaterial(
+            accessKeyId: config.accessKeyId,
+            accessKeySecret: config.accessKeySecret,
+            securityToken: config.securityToken
+        )
+        self.sourceProvider = nil
+        self.accessKeyId = material.accessKeyId
+        self.accessKeySecret = material.accessKeySecret
+        self.securityToken = material.securityToken
+        self.credentialPath = CredentialPath.appendAction(
+            material.credentialPath,
+            action: CredentialPath.actionAssumeRole,
+            typeCode: CredentialPath.typeSTS
+        )
+        self.stsHost = (config.host?.isEmpty == false) ? config.host! : "sts.aliyuncs.com"
+        self.transportProtocol = (config.protocol_?.isEmpty == false) ? config.protocol_! : "https"
+        self.roleArn = config.roleArn ?? ""
+        self.regionId = config.regionId ?? "cn-hangzhou"
+        self.policy = config.policy ?? ""
+        self.roleSessionName =  config.roleSessionName ?? "defaultSessionName"
+        self.durationSeconds = config.roleSessionExpiration ?? 3600
+        self.connectionTimeout = config.connectTimeout ?? 1000
+        self.readTimeout = config.timeout ?? 1000
+    }
+
+    /// Composable chain entry. The existing Config-only initializer keeps its
+    /// behavior; this one signs every AssumeRole with the single snapshot
+    /// acquired from `sourceProvider` and reports the upstream path with
+    /// `r,t` appended, together with the cached signing material.
+    public init(config: Config, sourceProvider: CredentialsProvider) throws {
+        self.sourceProvider = sourceProvider
+        self.accessKeyId = ""
+        self.accessKeySecret = ""
+        self.securityToken = ""
+        self.credentialPath = ""
+        self.stsHost = (config.host?.isEmpty == false) ? config.host! : "sts.aliyuncs.com"
+        self.transportProtocol = (config.protocol_?.isEmpty == false) ? config.protocol_! : "https"
         self.roleArn = config.roleArn ?? ""
         self.regionId = config.regionId ?? "cn-hangzhou"
         self.policy = config.policy ?? ""
@@ -115,11 +160,34 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
     }
 
     override func refreshCredential() async throws -> Credential {
+        let signingAccessKeyId: String
+        let signingAccessKeySecret: String
+        let signingSecurityToken: String
+        let signingCredentialPath: String
+        if let sourceProvider = self.sourceProvider {
+            guard let upstream = try await sourceProvider.getCredential() else {
+                throw CredentialException.EmptyOrNil("upstream credential of ram_role_arn cannot be empty.")
+            }
+            signingAccessKeyId = upstream.getAccessKeyId()
+            signingAccessKeySecret = upstream.getAccessKeySecret()
+            signingSecurityToken = upstream.getSecurityToken()
+            signingCredentialPath = CredentialPath.appendAction(
+                upstream.getCredentialPath() ?? "",
+                action: CredentialPath.actionAssumeRole,
+                typeCode: CredentialPath.typeSTS
+            )
+        } else {
+            signingAccessKeyId = self.accessKeyId
+            signingAccessKeySecret = self.accessKeySecret
+            signingSecurityToken = self.securityToken
+            signingCredentialPath = self.credentialPath
+        }
         let request = Tea.TeaRequest()
+        request.protocol_ = self.transportProtocol
         request.method = "GET"
         request.pathname = "/"
         request.headers = [
-            "host": "sts.aliyuncs.com",
+            "host": self.stsHost,
             "user-agent": getDefaultUserAgent()
         ]
         let runtime : [String: Any] = [
@@ -133,18 +201,21 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
         params["Version"] = "2015-04-01"
         params["DurationSeconds"] = self.durationSeconds.toString();
         params["RoleArn"] = self.roleArn;
-        params["AccessKeyId"] = self.accessKeyId;
+        params["AccessKeyId"] = signingAccessKeyId;
         params["RegionId"] = self.regionId;
         params["RoleSessionName"] = self.roleSessionName;
         params["SignatureVersion"] = "1.0"
         params["SignatureMethod"] = "HMAC-SHA1"
         params["Timestamp"] = Date().toString(format: DateFormat)
         params["SignatureNonce"] = uuid()
+        if !signingSecurityToken.isEmpty {
+            params["SecurityToken"] = signingSecurityToken
+        }
         if !self.policy.isEmpty {
             params["Policy"] = self.policy
         }
         var strToSign: String = stringToSign(method: "GET", query: params)
-        params["Signature"] = strToSign.generateSignature(secret: self.accessKeySecret + "&")
+        params["Signature"] = strToSign.generateSignature(secret: signingAccessKeySecret + "&")
         request.query = params
         response = try await Tea.TeaCore.doAction(request, runtime);
         let content = String(data: response.body!, encoding: .utf8) ?? "{}"
@@ -157,6 +228,7 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
             let expiration: String = credentials["Expiration"] as! String
             super.expiration = expiration.convertToDate(format: DateFormat).toTimestamp()
             let credential : StsCredential = try StsCredential(ak, secret, token)
+            credential.credentialPath = signingCredentialPath
             return credential
         } else {
             throw CredentialException.RequestError(result)
@@ -173,12 +245,17 @@ open class RsaKeyPairCredentialProvider: CredentialsProvider {
     private var connectionTimeout : Int
     private var readTimeout : Int
 
+    /// Fixed path of an RSA-key-pair session credential: the private key signed
+    /// the request and the final material is an RSA-signed key pair.
+    let credentialPath: String
+
     public init(config: Config) throws {
         if (config.publicKeyId ?? "").isEmpty || (config.privateKeySecret ?? "").isEmpty {
             throw CredentialException.EmptyOrNil(
                     "You must provide a valid pair of Public Key ID(Config.publicKeyId) and Private Key Secret(Config.privateKeySecret)."
             )
         }
+        self.credentialPath = CredentialPath.rsaKeyPairPath
         self.publicKeyId = config.publicKeyId!
         self.privateKeySecret = config.privateKeySecret!
         self.regionId = config.regionId ?? "cn-hangzhou"
@@ -224,6 +301,7 @@ open class RsaKeyPairCredentialProvider: CredentialsProvider {
             let expiration: String = credentials["Expiration"] as! String
             super.expiration = expiration.convertToDate(format: DateFormat).toTimestamp()
             let credential : AccessKeyCredential = try AccessKeyCredential(ak, secret)
+            credential.credentialPath = self.credentialPath
             return credential
         } else {
             throw CredentialException.RequestError(result)
@@ -270,6 +348,7 @@ open class URICredentialProvider: CredentialsProvider {
             let expiration: String = result["Expiration"] as! String
             super.expiration = expiration.convertToDate(format: DateFormat).toTimestamp()
             let credential : StsCredential = try StsCredential(ak, secret, token)
+            credential.credentialPath = CredentialPath.uriPath
             return credential
         } else {
             throw CredentialException.RequestError(result)
@@ -281,13 +360,20 @@ open class URICredentialProvider: CredentialsProvider {
 open class OIDCRoleArnCredentialProvider: CredentialsProvider {
     private let roleArn: String
     private let oidcProviderArn: String
+    private let oidcToken: String
     private let oidcTokenFilePath: String
     private let roleSessionName: String
     private let durationSeconds: Int
     private let policy: String
     private let stsHost: String
+    private let transportProtocol: String
     private let connectionTimeout: Int
     private let readTimeout: Int
+
+    /// Ordered path of the token source with the OIDC exchange appended, e.g.
+    /// `e,w,t` when the token came from the environment, or `e,o,w,t` when the
+    /// environment pointed at the token file.
+    let credentialPath: String
 
     public init(config: Config) throws {
         let env = ProcessInfo.processInfo.environment
@@ -297,9 +383,10 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
         let oidcProviderArn = (config.oidcProviderArn?.isEmpty == false ? config.oidcProviderArn : nil)
             ?? env["ALIBABA_CLOUD_OIDC_PROVIDER_ARN"]
             ?? ""
-        let oidcTokenFilePath = (config.oidcTokenFilePath?.isEmpty == false ? config.oidcTokenFilePath : nil)
-            ?? env["ALIBABA_CLOUD_OIDC_TOKEN_FILE"]
-            ?? ""
+        let configuredToken = (config.oidcToken?.isEmpty == false ? config.oidcToken : nil)
+        let environmentToken = (env["ALIBABA_CLOUD_OIDC_TOKEN"]?.isEmpty == false ? env["ALIBABA_CLOUD_OIDC_TOKEN"] : nil)
+        let configuredTokenFile = (config.oidcTokenFilePath?.isEmpty == false ? config.oidcTokenFilePath : nil)
+        let environmentTokenFile = (env["ALIBABA_CLOUD_OIDC_TOKEN_FILE"]?.isEmpty == false ? env["ALIBABA_CLOUD_OIDC_TOKEN_FILE"] : nil)
         let roleSessionName = (config.roleSessionName?.isEmpty == false ? config.roleSessionName : nil)
             ?? env["ALIBABA_CLOUD_ROLE_SESSION_NAME"]
             ?? "credentials-swift-\(Int(Date().timeIntervalSince1970))"
@@ -315,7 +402,22 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
                 "oidcProviderArn or environment variable ALIBABA_CLOUD_OIDC_PROVIDER_ARN cannot be empty."
             )
         }
-        if oidcTokenFilePath.isEmpty {
+
+        // The source is decided at construction time, before the exchange.
+        let tokenSource: String
+        if configuredToken != nil {
+            tokenSource = CredentialPath.sourceParams
+        }
+        else if environmentToken != nil {
+            tokenSource = CredentialPath.sourceEnv
+        }
+        else if configuredTokenFile != nil {
+            tokenSource = CredentialPath.sourceParams + "," + CredentialPath.sourceOIDCFile
+        }
+        else if environmentTokenFile != nil {
+            tokenSource = CredentialPath.sourceEnv + "," + CredentialPath.sourceOIDCFile
+        }
+        else {
             throw CredentialException.EmptyOrNil(
                 "oidcTokenFilePath or environment variable ALIBABA_CLOUD_OIDC_TOKEN_FILE cannot be empty."
             )
@@ -328,13 +430,16 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
 
         self.roleArn = roleArn
         self.oidcProviderArn = oidcProviderArn
-        self.oidcTokenFilePath = oidcTokenFilePath
+        self.oidcToken = configuredToken ?? environmentToken ?? ""
+        self.oidcTokenFilePath = configuredTokenFile ?? environmentTokenFile ?? ""
         self.roleSessionName = roleSessionName
         self.durationSeconds = durationSeconds
         self.policy = config.policy ?? ""
         self.connectionTimeout = config.connectTimeout ?? 5000
         self.readTimeout = config.timeout ?? 10000
         self.stsHost = OIDCRoleArnCredentialProvider.resolveStsHost(config: config, env: env)
+        self.transportProtocol = (config.protocol_?.isEmpty == false) ? config.protocol_! : "https"
+        self.credentialPath = tokenSource + "," + CredentialPath.actionOIDC + "," + CredentialPath.typeSTS
     }
 
     static func resolveStsHost(config: Config, env: [String: String] = ProcessInfo.processInfo.environment) -> String {
@@ -343,13 +448,16 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
         }
         let region = (config.regionId?.isEmpty == false ? config.regionId : nil)
             ?? (env["ALIBABA_CLOUD_STS_REGION"]?.isEmpty == false ? env["ALIBABA_CLOUD_STS_REGION"] : nil)
-        if let region, !region.isEmpty {
+        if let region = region, !region.isEmpty {
             return "sts.\(region).aliyuncs.com"
         }
         return "sts.aliyuncs.com"
     }
 
     func readOIDCToken() async throws -> String {
+        if !oidcToken.isEmpty {
+            return oidcToken
+        }
         let path = oidcTokenFilePath
         return try await withCheckedThrowingContinuation { continuation in
             // File I/O must not block Swift's cooperative executor.
@@ -367,7 +475,7 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
 
     func buildAssumeRoleWithOIDCRequest(token: String) -> Tea.TeaRequest {
         let request = Tea.TeaRequest()
-        request.protocol_ = "https"
+        request.protocol_ = transportProtocol
         request.method = "POST"
         request.pathname = "/"
         request.headers = [
@@ -408,7 +516,9 @@ open class OIDCRoleArnCredentialProvider: CredentialsProvider {
             throw CredentialException.RequestError(result)
         }
         self.expiration = expiration.convertToDate(format: DateFormat).toTimestamp()
-        return try StsCredential(ak, secret, token)
+        let credential = try StsCredential(ak, secret, token)
+        credential.credentialPath = self.credentialPath
+        return credential
     }
 
     func processOIDCResponse(statusCode: Int32, body: Data?) throws -> Credential {
