@@ -20,6 +20,8 @@ public class Config: Tea.TeaModel {
     public var roleSessionExpiration: Int?
     public var oidcProviderArn: String?
     public var oidcTokenFilePath: String?
+    public var oidcToken: String?
+    public var protocol_: String?
     public var credentialsURI: String?
     public var regionId: String?
     
@@ -88,6 +90,12 @@ public class Config: Tea.TeaModel {
         if self.oidcTokenFilePath != nil {
             map["oidcTokenFilePath"] = self.oidcTokenFilePath
         }
+        if self.oidcToken != nil {
+            map["oidcToken"] = self.oidcToken
+        }
+        if self.protocol_ != nil {
+            map["protocol"] = self.protocol_
+        }
         if self.credentialsURI != nil {
             map["credentialsURI"] = self.credentialsURI
         }
@@ -152,6 +160,12 @@ public class Config: Tea.TeaModel {
         }
         if let value = dict["oidcTokenFilePath"] as? String {
             self.oidcTokenFilePath = value
+        }
+        if let value = dict["oidcToken"] as? String {
+            self.oidcToken = value
+        }
+        if let value = dict["protocol"] as? String {
+            self.protocol_ = value
         }
         if let value = dict["credentialsURI"] as? String {
             self.credentialsURI = value

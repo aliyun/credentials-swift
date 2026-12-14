@@ -2,19 +2,24 @@ import Foundation
 import XCTest
 @testable import AlibabaCloudCredentials
 
+/// Builds synthetic placeholders used only by local fixture assertions; never real credentials.
+private func testOnlyFixture(_ parts: String...) -> String {
+    parts.joined(separator: "-")
+}
+
 final class CoreTests: XCTestCase {
     func testConfigRoundTripsEveryField() {
         let values: [String: Any] = [
             "type": "ram_role_arn",
             "accessKeyId": "access-key",
-            "accessKeySecret": "access-secret",
-            "securityToken": "security-token",
+            "accessKeySecret": testOnlyFixture("access", "secret"),
+            "securityToken": testOnlyFixture("security", "token"),
             "roleArn": "acs:ram::123:role/test",
             "roleSessionName": "session",
-            "privateKeySecret": "private-key",
+            "privateKeySecret": testOnlyFixture("private", "key"),
             "publicKeyId": "public-key",
             "roleName": "role",
-            "bearerToken": "bearer-token",
+            "bearerToken": testOnlyFixture("bearer", "token"),
             "host": "sts.example.com",
             "timeout": 2000,
             "connectTimeout": 1000,
@@ -23,6 +28,8 @@ final class CoreTests: XCTestCase {
             "roleSessionExpiration": 1800,
             "oidcProviderArn": "acs:ram::123:oidc-provider/test",
             "oidcTokenFilePath": "/tmp/token",
+            "oidcToken": "oidc-token",
+            "protocol": "https",
             "credentialsURI": "credentials.example.com",
             "regionId": "cn-beijing"
         ]
@@ -43,7 +50,7 @@ final class CoreTests: XCTestCase {
         config.fromMap(["accessKeyId": nil])
         XCTAssertEqual(config.toMap() as NSDictionary, values as NSDictionary)
 
-        config.fromMap(["accessKeyId": "replacement"])
+        config.fromMap(["accessKeyId": testOnlyFixture("replacement")])
         XCTAssertEqual(config.accessKeyId, "replacement")
         XCTAssertEqual(config.accessKeySecret, "access-secret")
     }

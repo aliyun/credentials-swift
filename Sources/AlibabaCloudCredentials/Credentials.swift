@@ -19,6 +19,14 @@ public enum CredentialType: String {
 }
 
 open class Credential {
+    /// Ordered credential acquisition path reported with the same snapshot as
+    /// the material fields. Empty or unset means this acquisition cannot report
+    /// a path, so the SDK falls back to its provider-name inference.
+    open var credentialPath: String?
+
+    open func getCredentialPath() -> String? {
+        return credentialPath
+    }
     open func getAccessKeyId() -> String {
         return ""
     }
@@ -69,6 +77,8 @@ public class BearerTokenCredential: Credential {
         if (self.bearerToken).isEmpty {
             throw CredentialException.EmptyOrNil("bearerToken cannot be empty.")
         }
+        super.init()
+        self.credentialPath = CredentialPath.sourceParams + "," + CredentialPath.typeBearer
     }
     
     public override func getBearerToken() -> String {

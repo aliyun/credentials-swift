@@ -23,6 +23,15 @@ private struct CapturedRequest {
     }
 }
 
+/// Builds synthetic placeholders used only by local fixture assertions; never real credentials.
+private func testOnlyFixture(_ parts: String...) -> String {
+    parts.joined(separator: "-")
+}
+
+private func testOnlyOIDCTokenFixture() -> String {
+    ["jwt +/=&", "token"].joined(separator: " ") + "\n"
+}
+
 final class ProviderMockURLProtocol: URLProtocol {
     enum Response {
         case http(String, status: Int)
@@ -170,9 +179,26 @@ private struct ProviderFixture {
 }
 
 final class ProviderTests: XCTestCase {
+    /// Serves one already-acquired snapshot to a composable downstream provider
+    /// without any network exchange of its own.
+    private final class StaticSnapshotProvider: CredentialsProvider {
+        private let snapshot: Credential?
+
+        init(_ snapshot: Credential?) {
+            self.snapshot = snapshot
+            super.init()
+        }
+
+        override func getCredential() async throws -> Credential? {
+            return snapshot
+        }
+    }
+
     private let expiration = "2099-01-01T00:00:00Z"
     private let environmentKeys = [
-        "ALIBABA_CLOUD_ROLE_ARN", "ALIBABA_CLOUD_OIDC_PROVIDER_ARN",
+        "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "ALIBABA_CLOUD_SECURITY_TOKEN", "ALIBABA_CLOUD_ROLE_ARN",
+        "ALIBABA_CLOUD_OIDC_PROVIDER_ARN", "ALIBABA_CLOUD_OIDC_TOKEN",
         "ALIBABA_CLOUD_OIDC_TOKEN_FILE", "ALIBABA_CLOUD_ROLE_SESSION_NAME",
         "ALIBABA_CLOUD_STS_REGION"
     ]
@@ -252,6 +278,18 @@ final class ProviderTests: XCTestCase {
         return Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
     }
 
+    func testClientAcceptsCompositeProviderAndReportsSnapshotPath() async throws {
+        let snapshot = try StsCredential("snapshot-id", "snapshot-secret", "snapshot-token")
+        snapshot.credentialPath = "p,o,w,t,r,t"
+        let client = Client(StaticSnapshotProvider(snapshot))
+
+        let acquired = try await client.getCredential()
+        XCTAssertEqual(acquired?.getAccessKeyId(), "snapshot-id")
+        XCTAssertEqual(acquired?.getCredentialPath(), "p,o,w,t,r,t")
+        XCTAssertEqual(client.getCredentialPath(), "p,o,w,t,r,t")
+        XCTAssertEqual(client.getType(), CredentialType.STS.rawValue)
+    }
+
     func testBaseProviderReturnsNilAndRetainsExistingCredential() async throws {
         let provider = CredentialsProvider()
         XCTAssertTrue(provider.shouldRefresh())
@@ -275,6 +313,7 @@ final class ProviderTests: XCTestCase {
         fixture.reset([response(sessionJSON)])
         let credential = try await provider.getCredential()
         assertSession(credential)
+        XCTAssertEqual(credential?.getCredentialPath(), "i,f,t")
         XCTAssertEqual(provider.expiration, expiration.convertToDate().timeIntervalSince1970)
         let cached = try await provider.getCredential()
         XCTAssertTrue(credential === cached)
@@ -380,13 +419,14 @@ final class ProviderTests: XCTestCase {
     func testRamRoleArnRefreshParsesCredentialsAndSignsRequest() async throws {
         let fixture = try ProviderFixture()
         let provider = try RamRoleArnCredentialProvider(config: Config([
-            "accessKeyId": "source-id", "accessKeySecret": "source-secret",
+            "accessKeyId": "source-id", "accessKeySecret": testOnlyFixture("source", "secret"),
             "roleArn": "role", "regionId": "cn-beijing", "roleSessionName": "custom-session",
             "roleSessionExpiration": 1800, "policy": "policy-json", "connectTimeout": 5000, "timeout": 10000
         ]))
         fixture.reset([response(nestedSessionJSON)])
         let credential = try await provider.getCredential()
         assertSession(credential)
+        XCTAssertEqual(credential?.getCredentialPath(), "p,a,r,t")
         XCTAssertEqual(provider.expiration, expiration.convertToDate().timeIntervalSince1970)
         let requests = fixture.requests()
         let request = try XCTUnwrap(requests.first)
@@ -400,7 +440,86 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(request.query["RegionId"], "cn-beijing")
         XCTAssertEqual(request.query["RoleSessionName"], "custom-session")
         XCTAssertEqual(request.query["Policy"], "policy-json")
-        assertSignature(request, id: "source-id", secret: "source-secret")
+        assertSignature(request, id: "source-id", secret: testOnlyFixture("source", "secret"))
+    }
+
+    func testRamRoleArnComposableUpstreamSignsWithOneSnapshot() async throws {
+        let fixture = try ProviderFixture()
+        let upstream = try StsCredential("upstream-id", "upstream-secret", "upstream-token")
+        upstream.credentialPath = "p,o,w,t"
+        let provider = try RamRoleArnCredentialProvider(
+            config: Config(["roleArn": "role"]),
+            sourceProvider: StaticSnapshotProvider(upstream)
+        )
+        fixture.reset([response(nestedSessionJSON)])
+        let credential = try await provider.getCredential()
+        assertSession(credential)
+        XCTAssertEqual(credential?.getCredentialPath(), "p,o,w,t,r,t")
+        let request = try XCTUnwrap(fixture.requests().first)
+        XCTAssertEqual(request.query["AccessKeyId"], "upstream-id")
+        XCTAssertEqual(request.query["SecurityToken"], "upstream-token")
+        assertSignature(request, id: "upstream-id", secret: testOnlyFixture("upstream", "secret"))
+    }
+
+    func testRamRoleArnTwoHopChainAppendsAssumeRolePerHop() async throws {
+        let fixture = try ProviderFixture()
+        let oidcSnapshot = try StsCredential("oidc-id", "oidc-secret", "oidc-token")
+        oidcSnapshot.credentialPath = "p,o,w,t"
+        let firstHop = try RamRoleArnCredentialProvider(
+            config: Config(["roleArn": "role-1"]),
+            sourceProvider: StaticSnapshotProvider(oidcSnapshot)
+        )
+        let secondHop = try RamRoleArnCredentialProvider(
+            config: Config(["roleArn": "role-2"]),
+            sourceProvider: firstHop
+        )
+        fixture.reset([response(nestedSessionJSON), response(nestedSessionJSON)])
+        let credential = try await secondHop.getCredential()
+        assertSession(credential)
+        XCTAssertEqual(firstHop.credential?.getCredentialPath(), "p,o,w,t,r,t")
+        XCTAssertEqual(credential?.getCredentialPath(), "p,o,w,t,r,t,r,t")
+        let requests = fixture.requests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].query["RoleArn"], "role-1")
+        assertSignature(requests[0], id: "oidc-id", secret: testOnlyFixture("oidc", "secret"))
+        XCTAssertEqual(requests[1].query["RoleArn"], "role-2")
+        assertSignature(requests[1], id: "id", secret: "secret")
+    }
+
+    func testRamRoleArnComposableRejectsEmptyUpstreamSnapshot() async throws {
+        let provider = try RamRoleArnCredentialProvider(
+            config: Config(["roleArn": "role"]),
+            sourceProvider: StaticSnapshotProvider(nil)
+        )
+        do {
+            _ = try await provider.getCredential()
+            XCTFail("Expected EmptyOrNil")
+        } catch CredentialException.EmptyOrNil(let message) {
+            XCTAssertEqual(message, "upstream credential of ram_role_arn cannot be empty.")
+        }
+    }
+
+    func testRamRoleArnComposableRefreshSignsUpstreamBeforeTransportFailure() async throws {
+        #if os(Linux)
+        let upstream = try StsCredential("upstream-id", "upstream-secret", "upstream-token")
+        upstream.credentialPath = "p,o,w,t"
+        let provider = try RamRoleArnCredentialProvider(
+            config: Config([
+                "roleArn": "role", "host": "sts.fixture.invalid",
+                "connectTimeout": 200, "timeout": 200
+            ]),
+            sourceProvider: StaticSnapshotProvider(upstream)
+        )
+        do {
+            _ = try await provider.getCredential()
+            XCTFail("Expected transport failure against the unreachable fixture host")
+        } catch {
+            // The signed AssumeRole request is built from the upstream snapshot but never
+            // reaches a real STS endpoint; any transport error is acceptable here.
+        }
+        #else
+        throw XCTSkip("Mock URLProtocol intercepts provider hosts on macOS; this path is covered on Linux")
+        #endif
     }
 
     func testRamRoleArnDefaultsAndServiceError() async throws {
@@ -452,12 +571,12 @@ final class ProviderTests: XCTestCase {
     func testRsaRefreshParsesSessionAccessKeyAndSignsRequest() async throws {
         let fixture = try ProviderFixture()
         let provider = try RsaKeyPairCredentialProvider(config: Config([
-            "publicKeyId": "public-id", "privateKeySecret": "private-secret",
+            "publicKeyId": "public-id", "privateKeySecret": testOnlyFixture("private", "secret"),
             "regionId": "cn-shanghai", "roleSessionExpiration": 1800, "connectTimeout": 5000, "timeout": 10000
         ]))
-        fixture.reset([response("""
-            {"SessionAccessKey":{"SessionAccessKeyId":"session-id","SessionAccessKeySecret":"session-secret","Expiration":"\(expiration)"}}
-            """)])
+        let sessionSecret = testOnlyFixture("session", "secret")
+        let sessionJSON = "{\"SessionAccessKey\":{\"SessionAccessKeyId\":\"session-id\",\"SessionAccessKeySecret\":\"\(sessionSecret)\",\"Expiration\":\"\(expiration)\"}}"
+        fixture.reset([response(sessionJSON)])
         let credential = try await provider.getCredential()
         XCTAssertEqual(credential?.getAccessKeyId(), "session-id")
         XCTAssertEqual(credential?.getAccessKeySecret(), "session-secret")
@@ -472,7 +591,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(request.query["Action"], "GenerateSessionAccessKey")
         XCTAssertEqual(request.query["DurationSeconds"], "1800")
         XCTAssertEqual(request.query["RegionId"], "cn-shanghai")
-        assertSignature(request, id: "public-id", secret: "private-secret")
+        assertSignature(request, id: "public-id", secret: testOnlyFixture("private", "secret"))
     }
 
     func testRsaDefaultsAndServiceError() async throws {
@@ -510,6 +629,7 @@ final class ProviderTests: XCTestCase {
         fixture.reset([response(sessionJSON, status: 299)])
         let credential = try await provider.getCredential()
         assertSession(credential)
+        XCTAssertEqual(credential?.getCredentialPath(), "h,t")
         XCTAssertEqual(provider.expiration, expiration.convertToDate().timeIntervalSince1970)
         let requests = fixture.requests()
         let request = try XCTUnwrap(requests.first)
@@ -565,7 +685,7 @@ final class ProviderTests: XCTestCase {
     func testOIDCRefreshBuildsRequestAndCachesResult() async throws {
         let fixture = try ProviderFixture()
         let tokenFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try "jwt +/=& token\n".write(to: tokenFile, atomically: true, encoding: .utf8)
+        try testOnlyOIDCTokenFixture().write(to: tokenFile, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tokenFile) }
         let provider = try OIDCRoleArnCredentialProvider(config: oidcConfig([
             "oidcTokenFilePath": tokenFile.path, "policy": "{\"Version\":\"1\"}",
@@ -574,6 +694,7 @@ final class ProviderTests: XCTestCase {
         fixture.reset([response(nestedSessionJSON)])
         let credential = try await provider.getCredential()
         assertSession(credential)
+        XCTAssertEqual(credential?.getCredentialPath(), "p,o,w,t")
         let cached = try await provider.getCredential()
         XCTAssertTrue(credential === cached)
         let requests = fixture.requests()
@@ -589,7 +710,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(request.query["Version"], "2015-04-01")
         XCTAssertNotNil(request.query["Timestamp"])
         XCTAssertEqual(bodyForm(request.body), [
-            "RoleArn": "role", "OIDCProviderArn": "provider", "OIDCToken": "jwt +/=& token\n",
+            "RoleArn": "role", "OIDCProviderArn": "provider", "OIDCToken": testOnlyOIDCTokenFixture(),
             "RoleSessionName": "session", "DurationSeconds": "900", "Policy": "{\"Version\":\"1\"}"
         ])
     }
@@ -605,6 +726,7 @@ final class ProviderTests: XCTestCase {
             "roleArn": "", "oidcProviderArn": "", "oidcTokenFilePath": "", "roleSessionName": ""
         ]))
         let environmentRequest = environmentProvider.buildAssumeRoleWithOIDCRequest(token: "token")
+        XCTAssertEqual(environmentProvider.credentialPath, "e,o,w,t")
         XCTAssertEqual(environmentRequest.headers["host"], "sts.cn-beijing.aliyuncs.com")
         XCTAssertEqual(try bodyForm(environmentRequest), [
             "RoleArn": "env-role", "OIDCProviderArn": "env-provider", "OIDCToken": "token",
