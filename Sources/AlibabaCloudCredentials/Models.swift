@@ -17,6 +17,7 @@ public class Config: Tea.TeaModel {
     public var connectTimeout: Int?
     public var proxy: String?
     public var policy: String?
+    public var externalId: String?
     public var roleSessionExpiration: Int?
     public var oidcProviderArn: String?
     public var oidcTokenFilePath: String?
@@ -77,6 +78,9 @@ public class Config: Tea.TeaModel {
         }
         if self.proxy != nil {
             map["proxy"] = self.proxy
+        }
+        if let externalId = self.externalId {
+            map["externalId"] = externalId
         }
         if self.policy != nil {
             map["policy"] = self.policy
@@ -148,6 +152,9 @@ public class Config: Tea.TeaModel {
         }
         if let value = dict["proxy"] as? String {
             self.proxy = value
+        }
+        if let value = dict["externalId"] as? String {
+            self.externalId = value
         }
         if let value = dict["policy"] as? String {
             self.policy = value

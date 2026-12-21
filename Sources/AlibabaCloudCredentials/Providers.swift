@@ -109,6 +109,7 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
 
     private var roleArn: String
     private var policy: String
+    private let externalId: String?
     private var connectionTimeout : Int
     private var readTimeout : Int
 
@@ -132,6 +133,7 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
         self.roleArn = config.roleArn ?? ""
         self.regionId = config.regionId ?? "cn-hangzhou"
         self.policy = config.policy ?? ""
+        self.externalId = config.externalId
         self.roleSessionName =  config.roleSessionName ?? "defaultSessionName"
         self.durationSeconds = config.roleSessionExpiration ?? 3600
         self.connectionTimeout = config.connectTimeout ?? 1000
@@ -153,6 +155,7 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
         self.roleArn = config.roleArn ?? ""
         self.regionId = config.regionId ?? "cn-hangzhou"
         self.policy = config.policy ?? ""
+        self.externalId = config.externalId
         self.roleSessionName =  config.roleSessionName ?? "defaultSessionName"
         self.durationSeconds = config.roleSessionExpiration ?? 3600
         self.connectionTimeout = config.connectTimeout ?? 1000
@@ -210,6 +213,9 @@ open class RamRoleArnCredentialProvider: CredentialsProvider {
         params["SignatureNonce"] = uuid()
         if !signingSecurityToken.isEmpty {
             params["SecurityToken"] = signingSecurityToken
+        }
+        if let externalId = self.externalId, !externalId.isEmpty {
+            params["ExternalId"] = externalId
         }
         if !self.policy.isEmpty {
             params["Policy"] = self.policy
