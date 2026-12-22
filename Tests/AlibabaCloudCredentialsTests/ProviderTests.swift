@@ -416,6 +416,24 @@ final class ProviderTests: XCTestCase {
         }
     }
 
+    func testExternalIdRoundTripAndSignedRequest() async throws {
+        let config = Config([
+            "roleArn": "role", "accessKeyId": "source-id",
+            "accessKeySecret": testOnlyFixture("source", "secret"),
+            "externalId": "tenant+abc/12", "policy": "policy-json"
+        ])
+        XCTAssertNil(Config().toMap()["externalId"])
+        XCTAssertEqual(Config(config.toMap()).externalId, "tenant+abc/12")
+        let fixture = try ProviderFixture()
+        fixture.reset([response(nestedSessionJSON)])
+        let provider = try RamRoleArnCredentialProvider(config: config)
+        _ = try await provider.getCredential()
+        let request = try XCTUnwrap(fixture.requests().first)
+        XCTAssertEqual(request.query["ExternalId"], "tenant+abc/12")
+        XCTAssertEqual(request.query["Policy"], "policy-json")
+        assertSignature(request, id: "source-id", secret: testOnlyFixture("source", "secret"))
+    }
+
     func testRamRoleArnRefreshParsesCredentialsAndSignsRequest() async throws {
         let fixture = try ProviderFixture()
         let provider = try RamRoleArnCredentialProvider(config: Config([
@@ -439,6 +457,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(request.query["RoleArn"], "role")
         XCTAssertEqual(request.query["RegionId"], "cn-beijing")
         XCTAssertEqual(request.query["RoleSessionName"], "custom-session")
+        XCTAssertNil(request.query["ExternalId"])
         XCTAssertEqual(request.query["Policy"], "policy-json")
         assertSignature(request, id: "source-id", secret: testOnlyFixture("source", "secret"))
     }
@@ -448,7 +467,7 @@ final class ProviderTests: XCTestCase {
         let upstream = try StsCredential("upstream-id", "upstream-secret", "upstream-token")
         upstream.credentialPath = "p,o,w,t"
         let provider = try RamRoleArnCredentialProvider(
-            config: Config(["roleArn": "role"]),
+            config: Config(["roleArn": "role", "externalId": "for-test"]),
             sourceProvider: StaticSnapshotProvider(upstream)
         )
         fixture.reset([response(nestedSessionJSON)])
@@ -457,6 +476,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(credential?.getCredentialPath(), "p,o,w,t,r,t")
         let request = try XCTUnwrap(fixture.requests().first)
         XCTAssertEqual(request.query["AccessKeyId"], "upstream-id")
+        XCTAssertEqual(request.query["ExternalId"], "for-test")
         XCTAssertEqual(request.query["SecurityToken"], "upstream-token")
         assertSignature(request, id: "upstream-id", secret: testOnlyFixture("upstream", "secret"))
     }
@@ -466,7 +486,7 @@ final class ProviderTests: XCTestCase {
         let oidcSnapshot = try StsCredential("oidc-id", "oidc-secret", "oidc-token")
         oidcSnapshot.credentialPath = "p,o,w,t"
         let firstHop = try RamRoleArnCredentialProvider(
-            config: Config(["roleArn": "role-1"]),
+            config: Config(["roleArn": "role-1", "externalId": ""]),
             sourceProvider: StaticSnapshotProvider(oidcSnapshot)
         )
         let secondHop = try RamRoleArnCredentialProvider(
@@ -480,6 +500,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(credential?.getCredentialPath(), "p,o,w,t,r,t,r,t")
         let requests = fixture.requests()
         XCTAssertEqual(requests.count, 2)
+        XCTAssertNil(requests[0].query["ExternalId"])
         XCTAssertEqual(requests[0].query["RoleArn"], "role-1")
         assertSignature(requests[0], id: "oidc-id", secret: testOnlyFixture("oidc", "secret"))
         XCTAssertEqual(requests[1].query["RoleArn"], "role-2")

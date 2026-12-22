@@ -27,16 +27,13 @@ jobs:
   macos:
     name: ${{ matrix.name }}
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         include:
           # Use each Xcode's bundled compiler and SDK together.
-          - os: macos-14
-            xcode_select: /Applications/Xcode_15.0.1.app/Contents/Developer
-            name: Swift 5.9 (Xcode 15.0.1) on macos-14
-          - os: macos-14
-            xcode_select: /Applications/Xcode_15.3.app/Contents/Developer
-            name: Swift 5.10 (Xcode 15.3) on macos-14
+          # Swift 5.9 and 5.10 remain in the Linux matrix. Hosted macOS
+          # images no longer provide their matching Xcode 15 SDKs.
           - os: macos-15
             xcode_select: /Applications/Xcode_16.app/Contents/Developer
             name: Swift 6.0 (Xcode 16.0) on macos-15
